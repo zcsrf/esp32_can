@@ -37,9 +37,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "driver/gpio.h"
-#include "driver/adc.h"
 #include "esp_system.h"
-#include "esp_adc_cal.h"
 #include "driver/twai.h"
 #include <string.h>
 #include <sstream>
@@ -99,15 +97,15 @@ public:
   #endif
 
 protected:
-  bool readyForTraffic;
+  volatile bool readyForTraffic;
   int cyclesSinceTraffic;
                                                                       //tx,         rx,           mode
   twai_general_config_t twai_general_cfg = TWAI_GENERAL_CONFIG_DEFAULT(GPIO_NUM_17, GPIO_NUM_16, TWAI_MODE_NORMAL);
   twai_timing_config_t twai_speed_cfg = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t twai_filters_cfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
-  QueueHandle_t callbackQueue;
-  QueueHandle_t rx_queue;
+  QueueHandle_t callbackQueue = NULL;
+  QueueHandle_t rx_queue = NULL;
 
   TaskHandle_t CAN_WatchDog_Builtin_handler = NULL;
   TaskHandle_t task_CAN_handler = NULL;
@@ -117,6 +115,19 @@ private:
   // Pin variables
   ESP32_FILTER filters[BI_NUM_FILTERS];
   int rxBufferSize;
+
+  //true only while the driver is installed and was started. The watchdog may only touch the driver while
+  //this is set, and only while holding driverMux, so that disable() can't free the driver underneath it.
+  volatile bool driverInstalled = false;
+  portMUX_TYPE driverMux = portMUX_INITIALIZER_UNLOCKED;
+
+  //these act on the controller that belongs to this object
+  esp_err_t driverStatus(twai_status_info_t *info);
+  esp_err_t driverStart();
+  esp_err_t driverStop();
+  esp_err_t driverRecover();
+  esp_err_t driverUninstall();
+  void deleteQueues();
 
   static void task_CAN(void *pvParameters);
   static void task_LowLevelRX(void *pvParameters);

@@ -77,40 +77,89 @@ void ESP32CAN::setCANPins(gpio_num_t rxPin, gpio_num_t txPin)
     twai_general_cfg.tx_io = txPin;
 }
 
+//The calls without _v2 always act on controller 0, so they can't be used when there is more than one controller
+esp_err_t ESP32CAN::driverStatus(twai_status_info_t *info)
+{
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    return twai_get_status_info_v2(bus_handle, info);
+#else
+    return twai_get_status_info(info);
+#endif
+}
+
+esp_err_t ESP32CAN::driverStart()
+{
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    return twai_start_v2(bus_handle);
+#else
+    return twai_start();
+#endif
+}
+
+esp_err_t ESP32CAN::driverStop()
+{
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    return twai_stop_v2(bus_handle);
+#else
+    return twai_stop();
+#endif
+}
+
+esp_err_t ESP32CAN::driverRecover()
+{
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    return twai_initiate_recovery_v2(bus_handle);
+#else
+    return twai_initiate_recovery();
+#endif
+}
+
+esp_err_t ESP32CAN::driverUninstall()
+{
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    return twai_driver_uninstall_v2(bus_handle);
+#else
+    return twai_driver_uninstall();
+#endif
+}
+
 void ESP32CAN::CAN_WatchDog_Builtin( void *pvParameters )
 {
     ESP32CAN* espCan = (ESP32CAN*)pvParameters;
     const TickType_t xDelay = 200 / portTICK_PERIOD_MS;
     twai_status_info_t status_info;
+    bool recovering = false;
 
     for(;;)
     {
         vTaskDelay( xDelay );
         espCan->cyclesSinceTraffic++;
 
-        esp_err_t result;
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
-        result = twai_get_status_info_v2(espCan->bus_handle, &status_info);
-#else
-        result = twai_get_status_info(&status_info);
-#endif
-        if (result == ESP_OK)
+        esp_err_t recoverResult = ESP_OK;
+        esp_err_t restartResult = ESP_OK;
+
+        //no printing in here, that isn't allowed in a critical section
+        portENTER_CRITICAL(&espCan->driverMux);
+        if (espCan->driverInstalled && espCan->driverStatus(&status_info) == ESP_OK)
         {
             if (status_info.state == TWAI_STATE_BUS_OFF)
             {
                 espCan->cyclesSinceTraffic = 0;
-
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
-                result = twai_initiate_recovery_v2(espCan->bus_handle);
-#else
-                result = twai_initiate_recovery();
-#endif
-                if (result != ESP_OK)
-                {
-                    printf("Could not initiate bus recovery!\n");
-                }
+                recoverResult = espCan->driverRecover();
+                if (recoverResult == ESP_OK) recovering = true;
             }
+            else if (recovering && status_info.state == TWAI_STATE_STOPPED)
+            {
+                //recovery ends in the stopped state, the driver has to be started again by hand
+                restartResult = espCan->driverStart();
+                if (restartResult == ESP_OK) recovering = false;
+            }
+            else if (status_info.state == TWAI_STATE_RUNNING) recovering = false;
         }
+        portEXIT_CRITICAL(&espCan->driverMux);
+
+        if (recoverResult != ESP_OK) printf("Could not initiate bus recovery!\n");
+        if (restartResult != ESP_OK) printf("Could not restart after bus recovery!\n");
     }
 }
 
@@ -255,7 +304,8 @@ void ESP32CAN::_init()
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
         std::ostringstream canWatchDogTaskNameStream;
         canWatchDogTaskNameStream << "CAN_WD_BI_CAN" << twai_general_cfg.controller_id;
-        const char *canWatchDogTaskName = canWatchDogTaskNameStream.str().c_str();
+        std::string canWatchDogTaskNameStr = canWatchDogTaskNameStream.str(); //has to outlive the pointer below
+        const char *canWatchDogTaskName = canWatchDogTaskNameStr.c_str();
 #else
         const char *canWatchDogTaskName = "CAN_WD_BI";
 #endif
@@ -274,7 +324,7 @@ uint32_t ESP32CAN::init(uint32_t ul_baudrate)
     ESP_LOGD("CAN", "Init called");
     _init();
     ESP_LOGD("CAN", "Init done");
-    set_baudrate(ul_baudrate);
+    if (set_baudrate(ul_baudrate) == 0) return 0; //unsupported speed or the driver didn't start
     ESP_LOGD("CAN", "Baudrate set");
     if (debuggingMode)
     {
@@ -297,21 +347,6 @@ uint32_t ESP32CAN::init(uint32_t ul_baudrate)
             printf("Failed to reconfigure alerts");
         }
     }
-    //this task implements our better filtering on top of the TWAI library. Accept all frames then filter in here VVVVV
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
-    std::ostringstream canLowLevelTaskNameStream;
-    canLowLevelTaskNameStream << "CAN_LORX_CAN" << twai_general_cfg.controller_id;
-    const char* canLowLevelTaskName = canLowLevelTaskNameStream.str().c_str();
-#else
-    const char* canLowLevelTaskName = "CAN_LORX_CAN0";
-#endif
-
-#if defined(CONFIG_FREERTOS_UNICORE)
-    xTaskCreate(ESP32CAN::task_LowLevelRX, canLowLevelTaskName, 4096, this, 19, NULL);
-#else
-    xTaskCreatePinnedToCore(ESP32CAN::task_LowLevelRX, canLowLevelTaskName, 4096, this, 19, NULL, 1);
-#endif
-    readyForTraffic = true;
     return ul_baudrate;
 }
 
@@ -321,8 +356,8 @@ uint32_t ESP32CAN::beginAutoSpeed()
 
     _init();
 
-    readyForTraffic = false;
-    twai_stop();
+    disable();
+    if (driverInstalled) return 0; //could not be stopped, so other speeds can't be tried
     twai_general_cfg.mode = TWAI_MODE_LISTEN_ONLY;
     int idx = 0;
     while (valid_timings[idx].speed != 0)
@@ -348,13 +383,14 @@ uint32_t ESP32CAN::beginAutoSpeed()
         idx++;
     }
     Serial.println("None of the tested CAN speeds worked!");
-    twai_stop();
+    disable();
     return 0;
 }
 
 uint32_t ESP32CAN::set_baudrate(uint32_t ul_baudrate)
 {
     disable();
+    if (driverInstalled) return 0; //could not be stopped, so it is still using the old speed
     //now try to find a valid timing to use
     int idx = 0;
     while (valid_timings[idx].speed != 0)
@@ -363,7 +399,7 @@ uint32_t ESP32CAN::set_baudrate(uint32_t ul_baudrate)
         {
             twai_speed_cfg = valid_timings[idx].cfg;
             enable();
-            return ul_baudrate;
+            return driverInstalled ? ul_baudrate : 0;
         }
         idx++;
     }
@@ -387,6 +423,8 @@ void ESP32CAN::setNoACKMode(bool state)
 
 void ESP32CAN::enable()
 {
+    if (driverInstalled) return; //already running
+
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
     if (twai_driver_install_v2(&twai_general_cfg, &twai_speed_cfg, &twai_filters_cfg, &bus_handle) == ESP_OK) {
         printf("Driver installed - bus %d\n", twai_general_cfg.controller_id);
@@ -411,80 +449,114 @@ void ESP32CAN::enable()
     callbackQueue = xQueueCreate(16, sizeof(CAN_FRAME));
     rx_queue = xQueueCreate(rxBufferSize, sizeof(CAN_FRAME));
 
+    if (!callbackQueue || !rx_queue || driverStart() != ESP_OK)
+    {
+        printf("Failed to start TWAI driver\n");
+        deleteQueues();
+        driverUninstall();
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+        bus_handle = nullptr;
+#endif
+        return;
+    }
+    printf("TWAI Driver started\n");
+
+    //the tasks are created last so that the RX task finds everything ready and starts receiving right away
+    driverInstalled = true;
+    readyForTraffic = true;
+
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
     std::ostringstream canHandlerTaskNameStream;
     std::ostringstream canLowLevelTaskNameStream;
     canHandlerTaskNameStream << "CAN_RX_CAN" << twai_general_cfg.controller_id;
     canLowLevelTaskNameStream << "CAN_LORX_CAN" << twai_general_cfg.controller_id;
-    const char* canHandlerTaskName = canHandlerTaskNameStream.str().c_str();
-    const char* canLowLevelTaskName = canLowLevelTaskNameStream.str().c_str();
+    std::string canHandlerTaskNameStr = canHandlerTaskNameStream.str(); //these have to outlive the pointers below
+    std::string canLowLevelTaskNameStr = canLowLevelTaskNameStream.str();
+    const char* canHandlerTaskName = canHandlerTaskNameStr.c_str();
+    const char* canLowLevelTaskName = canLowLevelTaskNameStr.c_str();
 #else
     const char* canHandlerTaskName = "CAN_RX_CAN";
     const char* canLowLevelTaskName = "CAN_LORX_CAN";
 #endif
 
     printf("Starting can handler task\n");
-    xTaskCreate(ESP32CAN::task_CAN, canHandlerTaskName, 8192, this, 15, &task_CAN_handler);
+    BaseType_t handlerCreated = xTaskCreate(ESP32CAN::task_CAN, canHandlerTaskName, 8192, this, 15, &task_CAN_handler);
 
-#if defined(CONFIG_FREERTOS_UNICORE)
-    printf("Starting low level RX task\n");
-    xTaskCreate(ESP32CAN::task_LowLevelRX, canLowLevelTaskName, 4096, this, 19, &task_LowLevelRX_handler);
-#else
     //this next task implements our better filtering on top of the TWAI library. Accept all frames then filter in here VVVVV
-    xTaskCreatePinnedToCore(&task_LowLevelRX, canLowLevelTaskName, 4096, this, 19, &task_LowLevelRX_handler, 1);
-#endif
-
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
-    //Start TWAI driver
-    if (twai_start_v2(bus_handle) == ESP_OK) {
-        printf("Driver started - bus %d\n", twai_general_cfg.controller_id);
-    } else {
-        printf("Failed to start driver\n");
-        return;
-    }
+    printf("Starting low level RX task\n");
+#if defined(CONFIG_FREERTOS_UNICORE)
+    BaseType_t lowLevelCreated = xTaskCreate(ESP32CAN::task_LowLevelRX, canLowLevelTaskName, 4096, this, 19, &task_LowLevelRX_handler);
 #else
-    // Start TWAI driver
-    if (twai_start() == ESP_OK)
-    {
-        printf("TWAI Driver started\n");
-    }
-    else
-    {
-        printf("Failed to start TWAI driver\n");
-        return;
-    }
+    BaseType_t lowLevelCreated = xTaskCreatePinnedToCore(&task_LowLevelRX, canLowLevelTaskName, 4096, this, 19, &task_LowLevelRX_handler, 1);
 #endif
 
-    readyForTraffic = true;
+    if (handlerCreated != pdPASS || lowLevelCreated != pdPASS)
+    {
+        printf("Failed to create the CAN tasks\n");
+        disable();
+    }
 }
 
 void ESP32CAN::disable()
 {
-    twai_status_info_t info;
-    if (twai_get_status_info(&info) == ESP_OK) {
-        if (info.state == TWAI_STATE_RUNNING) {
-            twai_stop();
-        }
+    if (!driverInstalled) return;
 
-        for (auto task : {task_CAN_handler, task_LowLevelRX_handler}) {
-            if (task != NULL)
-            {
-                vTaskDelete(task);
-                task = NULL;
-            }
-        }
-
-        for (auto queue : {rx_queue, callbackQueue}) {
-            if (queue) {
-                vQueueDelete(queue);
-            }
-        }
-
-        twai_driver_uninstall();
-    } else {
+    //these tasks get deleted below, so one of them can't be the one running this
+    TaskHandle_t currentTask = xTaskGetCurrentTaskHandle();
+    if (currentTask == task_CAN_handler || currentTask == task_LowLevelRX_handler)
+    {
+        printf("CAN can't be stopped or reconfigured from within a CAN callback!\n");
         return;
     }
+
+    //from here on the watchdog leaves the driver alone
+    portENTER_CRITICAL(&driverMux);
+    driverInstalled = false;
+    portEXIT_CRITICAL(&driverMux);
+
+    //The driver can't be uninstalled during bus-off recovery. That takes 1408 bit times (70ms at 20k) on a
+    //working bus, but never finishes if the bus is stuck.
+    twai_status_info_t info;
+    esp_err_t result = driverStatus(&info);
+    for (int i = 0; i < 20 && result == ESP_OK && info.state == TWAI_STATE_RECOVERING; i++)
+    {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        result = driverStatus(&info);
+    }
+    if (result == ESP_OK && info.state == TWAI_STATE_RECOVERING)
+    {
+        printf("Could not stop the driver, the bus is still recovering!\n");
+        driverInstalled = true; //everything is still in place, let the watchdog finish the recovery
+        return;
+    }
+
     readyForTraffic = false;
+    if (result == ESP_OK && info.state == TWAI_STATE_RUNNING) driverStop();
+
+    //no task may be waiting on the driver when it gets uninstalled
+    if (task_LowLevelRX_handler) vTaskDelete(task_LowLevelRX_handler);
+    if (task_CAN_handler) vTaskDelete(task_CAN_handler);
+    task_LowLevelRX_handler = NULL;
+    task_CAN_handler = NULL;
+    vTaskDelay(2); //a task that was running on the other core needs a moment to really be gone
+
+    deleteQueues();
+
+    if (driverUninstall() != ESP_OK) printf("Failed to uninstall TWAI driver\n");
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    bus_handle = nullptr;
+#endif
+}
+
+void ESP32CAN::deleteQueues()
+{
+    //clear the members first so that rx_avail() and friends never see a deleted queue
+    QueueHandle_t oldRx = rx_queue;
+    QueueHandle_t oldCallback = callbackQueue;
+    rx_queue = NULL;
+    callbackQueue = NULL;
+    if (oldRx) vQueueDelete(oldRx);
+    if (oldCallback) vQueueDelete(oldCallback);
 }
 
 //This function is too big to be running in interrupt context. Refactored so it doesn't.
@@ -553,7 +625,7 @@ bool ESP32CAN::processFrame(twai_message_t &frame)
 
 bool ESP32CAN::sendFrame(CAN_FRAME& txFrame)
 {
-    twai_message_t __TX_frame;
+    twai_message_t __TX_frame = {}; //clears the flags not set below (single shot, self reception, ...)
 
     __TX_frame.identifier = txFrame.id;
     __TX_frame.data_length_code = txFrame.length;
@@ -585,7 +657,7 @@ bool ESP32CAN::sendFrame(CAN_FRAME& txFrame)
         break;
     }
     
-    return true;
+    return result == ESP_OK;
 }
 
 bool ESP32CAN::rx_avail()
@@ -603,6 +675,7 @@ uint16_t ESP32CAN::available()
 uint32_t ESP32CAN::get_rx_buff(CAN_FRAME &msg)
 {
     CAN_FRAME frame;
+    if (!rx_queue) return false;
     //receive next CAN frame from queue
     if (uxQueueMessagesWaiting(rx_queue)) {
         if(xQueueReceive(rx_queue, &frame, 0) == pdTRUE)
