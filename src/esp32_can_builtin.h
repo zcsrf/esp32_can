@@ -47,6 +47,9 @@
 
 #define BI_RX_BUFFER_SIZE	64
 #define BI_TX_BUFFER_SIZE  16
+//Frames the TWAI driver holds until our RX task picks them up. Has to cover the time that higher priority tasks,
+//such as WiFi, can keep the RX task waiting. Each entry takes 13 bytes.
+#define BI_DRIVER_RX_QUEUE_SIZE 32
 
 typedef struct
 {

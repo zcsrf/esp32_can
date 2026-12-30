@@ -41,7 +41,7 @@ ESP32CAN::ESP32CAN(gpio_num_t rxPin, gpio_num_t txPin, uint8_t busNumber) : CAN_
     cyclesSinceTraffic = 0;
     readyForTraffic = false;
     twai_general_cfg.tx_queue_len = BI_TX_BUFFER_SIZE;
-    twai_general_cfg.rx_queue_len = 6;
+    twai_general_cfg.rx_queue_len = BI_DRIVER_RX_QUEUE_SIZE;
     rxBufferSize = BI_RX_BUFFER_SIZE;
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
@@ -53,7 +53,7 @@ ESP32CAN::ESP32CAN(gpio_num_t rxPin, gpio_num_t txPin, uint8_t busNumber) : CAN_
 ESP32CAN::ESP32CAN() : CAN_COMMON(BI_NUM_FILTERS) 
 {
     twai_general_cfg.tx_queue_len = BI_TX_BUFFER_SIZE;
-    twai_general_cfg.rx_queue_len = 6;
+    twai_general_cfg.rx_queue_len = BI_DRIVER_RX_QUEUE_SIZE;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
     bus_handle = nullptr;
 #endif
@@ -384,6 +384,7 @@ uint32_t ESP32CAN::beginAutoSpeed()
     }
     Serial.println("None of the tested CAN speeds worked!");
     disable();
+    twai_general_cfg.mode = oldMode.mode; //don't leave it in listen only mode
     return 0;
 }
 
@@ -604,7 +605,7 @@ bool ESP32CAN::processFrame(twai_message_t &frame)
                             xQueueSend(callbackQueue, &msg, 0);
                             return true;
 				        }
-				        else if (thisListener->isCallbackActive(numFilters)) //global catch-all 
+				        else if (thisListener->isCallbackActive(-1)) //global catch-all 
 				        {
                             msg.fid = 0x80000000ul + (listenerPos << 24ul) + 0xFF;
 					        xQueueSend(callbackQueue, &msg, 0);
